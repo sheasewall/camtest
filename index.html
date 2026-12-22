@@ -1,0 +1,226 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Road recorder</title>
+<style>
+:root{--bg:#141517;--panel:#1f2124;--line:#34373c;--ink:#f3f3f1;--dim:#a9adb3;--go:#ff4f00;--ok:#7fd18b;--warn:#ffc04d}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.45 system-ui,Roboto,sans-serif;padding:env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left)}
+button,select{font:inherit;color:inherit;min-height:48px;border-radius:10px;border:1px solid var(--line);background:var(--panel);padding:0 16px}
+button:focus-visible,select:focus-visible{outline:3px solid var(--go);outline-offset:2px}
+button:disabled{opacity:.45}
+[hidden]{display:none!important}
+main{display:grid;grid-template-columns:minmax(0,1fr);min-height:100svh;grid-template-rows:minmax(200px,52svh) auto}
+.view{position:relative;background:#000;overflow:hidden}
+video{width:100%;height:100%;object-fit:contain;display:block}
+.hint{position:absolute;inset:0;display:grid;place-content:center;text-align:center;padding:24px;color:var(--dim)}
+.hint h1{color:var(--ink);font-size:32px;line-height:1.05;margin:0 0 10px;font-weight:650}
+.hint p{margin:0 auto;max-width:34ch}
+.rec{position:absolute;left:12px;top:12px;background:#000b;border-radius:8px;padding:6px 12px;font-variant-numeric:tabular-nums;font-size:22px;font-weight:600}
+.rec::before{content:"";display:inline-block;width:12px;height:12px;border-radius:50%;background:var(--go);margin-right:10px}
+.ctl{padding:14px 16px 20px;display:flex;flex-direction:column;gap:12px}
+dl{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;margin:0}
+dl div{background:var(--panel);border-radius:10px;padding:8px 10px}
+dt{font-size:13px;color:var(--dim)}
+dd{margin:0;font-weight:600;font-variant-numeric:tabular-nums;font-size:16px}
+dd.ok{color:var(--ok)}dd.warn{color:var(--warn)}
+#main{background:var(--go);border-color:var(--go);color:#140600;font-size:20px;font-weight:700;min-height:68px}
+#main.stop{background:var(--ink);border-color:var(--ink);color:#141517}
+#mark{min-height:60px;font-size:18px}
+#msg{margin:0;color:var(--warn);font-size:15px}
+#msg:empty{display:none}
+label{display:flex;align-items:center;gap:10px;color:var(--dim);font-size:15px}label select{flex:1}
+section{grid-column:1/-1;padding:8px 16px 40px;border-top:1px solid var(--line)}
+h2{font-size:20px;margin:16px 0 4px}
+.s{border-top:1px solid var(--line);padding:14px 0}.s:first-of-type{border:0}
+.s b{display:block}.s span{color:var(--dim);font-size:15px}
+.row{display:flex;flex-wrap:wrap;gap:8px;margin-top:10px}
+details{margin-top:8px}summary{padding:10px 0;color:var(--dim);cursor:pointer}
+.f{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:4px 0;font-size:15px}.f i{font-style:normal;overflow-wrap:anywhere}
+@media(orientation:landscape){main{grid-template-columns:minmax(0,1fr) 300px;grid-template-rows:100svh auto}.ctl{overflow-y:auto;padding:12px}}
+</style>
+</head>
+<body>
+<main>
+  <div class="view">
+    <video id="v" muted playsinline autoplay></video>
+    <div class="hint" id="hint"><h1>Road recorder</h1><p>Records video, GPS and bumps on one clock. Set it up and press start while parked.</p></div>
+    <div class="rec" id="rec" hidden>0:00</div>
+  </div>
+  <div class="ctl">
+    <button id="main">Turn on camera and sensors</button>
+    <button id="mark" hidden>Mark this spot (passenger)</button>
+    <p id="msg" role="status"></p>
+    <dl>
+      <div><dt>Camera</dt><dd id="dCam">Off</dd></div>
+      <div><dt>GPS</dt><dd id="dGps">Off</dd></div>
+      <div><dt>Motion</dt><dd id="dMot">Off</dd></div>
+      <div><dt>Speed</dt><dd id="dSpd">–</dd></div>
+      <div><dt>Distance</dt><dd id="dDist">–</dd></div>
+      <div><dt>Space left</dt><dd id="dFree">–</dd></div>
+    </dl>
+    <label id="qWrap">Video <select id="q"><option value="1080">1080p, about 45 MB a minute</option><option value="720">720p, about 20 MB a minute</option></select></label>
+  </div>
+  <section>
+    <h2>Recordings</h2>
+    <div id="list"></div>
+  </section>
+</main>
+<script>
+{
+const $=i=>document.getElementById(i);
+const CLIP_MS=(+new URLSearchParams(location.search).get('clip')||60)*1000;
+// One clock for everything: epoch milliseconds that never jump mid-recording.
+const base=Date.now()-performance.now(), now=()=>base+performance.now();
+let stream,lock,on=false,ready=false,busy=false,S=null,mr=null,clipDone=Promise.resolve();
+let lastFix=null,motN=0,motSeen=false,saveErr=false;
+const msg=t=>$('msg').textContent=t||'';
+const set=(id,t,c='')=>{$(id).textContent=t;$(id).className=c};
+
+// ---------- storage: private on-device files, or memory if the browser refuses
+const mem=new Map();let root=null;
+const init=(async()=>{try{const d=await navigator.storage.getDirectory();const h=await d.getFileHandle('.probe',{create:true});const w=await h.createWritable();await w.write('x');await w.close();await d.removeEntry('.probe');root=d;navigator.storage.persist?.()}catch{root=null}})();
+async function put(dir,name,data){
+  if(root){const d=await root.getDirectoryHandle(dir,{create:true}),h=await d.getFileHandle(name,{create:true}),w=await h.createWritable();await w.write(data);await w.close()}
+  else{if(!mem.has(dir))mem.set(dir,new Map());mem.get(dir).set(name,new File([data],name))}
+}
+async function sessions(){
+  const out=[];
+  if(root){for await(const [n,h] of root.entries())if(h.kind==='directory'){const f=[];for await(const x of h.values())if(x.kind==='file'&&!x.name.endsWith('.crswap'))f.push(await x.getFile());out.push([n,f])}}
+  else for(const [n,m] of mem)out.push([n,[...m.values()]]);
+  out.forEach(s=>s[1].sort((a,b)=>a.name.localeCompare(b.name)));
+  return out.sort((a,b)=>b[0].localeCompare(a[0]));
+}
+const drop=async n=>root?root.removeEntry(n,{recursive:true}):mem.delete(n);
+
+// ---------- sensors
+async function openCam(){
+  const p=+$('q').value;
+  stream=await navigator.mediaDevices.getUserMedia({audio:false,video:{facingMode:{ideal:'environment'},width:{ideal:p*16/9},height:{ideal:p},frameRate:{ideal:30}}});
+  $('v').srcObject=stream;$('hint').hidden=true;
+  const s=stream.getVideoTracks()[0].getSettings();set('dCam',Math.min(s.width,s.height)+'p','ok');
+}
+function onFix(p){
+  const c=p.coords,t=now();
+  set('dGps','±'+Math.round(c.accuracy)+' m',c.accuracy<=12?'ok':'warn');
+  $('dSpd').textContent=c.speed==null?'–':Math.round(c.speed*2.23694)+' mph';
+  if(on){
+    S.gps.push([Math.round(p.timestamp),Math.round(t),c.latitude,c.longitude,c.altitude??'',c.accuracy,c.altitudeAccuracy??'',c.speed??'',c.heading??'']);
+    if(c.accuracy<30){if(S.prev){const d=hav(S.prev,c);if(d>4){S.dist+=d;S.prev=c}}else S.prev=c}
+    $('dDist').textContent=(S.dist/1609.34).toFixed(2)+' mi';
+  }
+  lastFix={t,c};
+}
+const hav=(a,b)=>{const r=Math.PI/180,x=Math.sin((b.latitude-a.latitude)*r/2),y=Math.sin((b.longitude-a.longitude)*r/2);return 12742000*Math.asin(Math.sqrt(x*x+Math.cos(a.latitude*r)*Math.cos(b.latitude*r)*y*y))};
+const n4=x=>x==null?'':x.toFixed(4);
+function onMotion(e){
+  const g=e.accelerationIncludingGravity,a=e.acceleration,r=e.rotationRate;
+  if(!g||g.x==null)return;
+  motN++;motSeen=true;
+  if(on)S.mot.push([now().toFixed(1),n4(g.x),n4(g.y),n4(g.z),n4(a?.x),n4(a?.y),n4(a?.z),n4(r?.alpha),n4(r?.beta),n4(r?.gamma)].join(','));
+}
+async function wake(){try{lock=await navigator.wakeLock.request('screen')}catch{}}
+
+async function setup(){
+  if(!isSecureContext||!navigator.mediaDevices)return msg('This browser blocks the camera and GPS for pages opened this way. Open the page from an https:// address or http://localhost.');
+  msg('');
+  try{await DeviceMotionEvent.requestPermission?.()}catch{}
+  try{await openCam()}catch(e){set('dCam','Blocked','warn');return msg('The camera did not open ('+e.name+'). Allow the camera for this site and try again.')}
+  set('dGps','Searching');set('dMot','Waiting');
+  addEventListener('devicemotion',onMotion);
+  navigator.geolocation.watchPosition(onFix,e=>{
+    set('dGps',e.code===1?'Blocked':'No fix','warn');
+    if(e.code===1)msg('GPS is blocked. Allow precise location for this site, then reload the page.');
+  },{enableHighAccuracy:true,maximumAge:0,timeout:20000});
+  setInterval(tick,1000);wake();ready=true;
+  $('main').textContent='Start recording';
+}
+
+// ---------- recording
+const mime=['video/mp4;codecs=avc1.640028','video/mp4;codecs=avc1.42E01F','video/webm;codecs=h264','video/webm;codecs=vp8','video/webm'].find(m=>self.MediaRecorder?.isTypeSupported(m));
+const text={
+  gps:s=>'gps_time_ms,clock_ms,lat,lon,alt_m,accuracy_m,alt_accuracy_m,speed_mps,heading_deg\n'+s.gps.map(r=>r.join(',')).join('\n')+'\n',
+  mot:s=>'clock_ms,ax_g,ay_g,az_g,ax,ay,az,rot_alpha,rot_beta,rot_gamma\n'+s.mot.join('\n')+'\n',
+  info:s=>JSON.stringify({version:1,started_ms:s.t0,ended_ms:s.t1??null,distance_m:Math.round(s.dist),clips:s.clips,marks:s.marks,gaps:s.gaps,mime,units:{accel:'m/s^2, *_g includes gravity',rotation:'deg/s',time:'epoch ms; clips, motion and clock_ms share one clock'},userAgent:navigator.userAgent},null,1)
+};
+async function saveLogs(s){await put(s.dir,'gps.csv',text.gps(s));await put(s.dir,'motion.csv',text.mot(s));await put(s.dir,'session.json',text.info(s))}
+const fail=e=>{saveErr=true;msg('Saving failed ('+e.name+'). The phone may be out of space. Stop and save what you have.')};
+
+function startClip(){
+  const s=S,parts=[],tr=stream.getVideoTracks()[0].getSettings();
+  const r=mr=new MediaRecorder(stream,{mimeType:mime,videoBitsPerSecond:$('q').value==='1080'?6e6:2.7e6});
+  const c={file:'clip_'+String(s.clips.length+1).padStart(3,'0')+(mime.includes('mp4')?'.mp4':'.webm'),start_ms:Math.round(now()),width:tr.width,height:tr.height,screen_angle:screen.orientation?.angle??0};
+  s.clips.push(c);
+  r.onstart=()=>c.start_ms=Math.round(now());
+  r.ondataavailable=e=>e.data.size&&parts.push(e.data);
+  clipDone=new Promise(done=>r.onstop=async()=>{
+    c.end_ms=Math.round(now());
+    // Start the next clip first so the gap in the video stays tiny.
+    if(on&&!document.hidden&&S===s)try{startClip()}catch(e){msg('The camera stopped ('+e.name+'). Stop and start again.')}
+    try{await put(s.dir,c.file,new Blob(parts,{type:mime}));await saveLogs(s)}catch(e){fail(e)}
+    s.pending--;done();
+  });
+  s.pending++;r.start(1000);
+}
+const endClip=()=>{if(mr?.state==='recording')mr.stop()};
+async function start(){
+  if(!mime)return msg('This browser cannot record video. Use an up-to-date Chrome.');
+  const d=new Date(),p=x=>String(x).padStart(2,'0');
+  S={dir:`road_${d.getFullYear()}-${p(d.getMonth()+1)}-${p(d.getDate())}_${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`,t0:Math.round(now()),gps:[],mot:[],clips:[],marks:[],gaps:[],dist:0,prev:null,pending:0};
+  saveErr=false;on=true;
+  try{startClip()}catch(e){on=false;return msg('Recording did not start ('+e.name+').')}
+  wake();msg(!lastFix?'Recording, but there is no GPS fix yet. Wait for one before you drive.':'');
+  $('main').textContent='Stop';$('main').className='stop';$('mark').hidden=false;$('rec').hidden=false;$('qWrap').hidden=true;$('dDist').textContent='0.00 mi';
+}
+async function stop(){
+  const s=S;on=false;s.t1=Math.round(now());endClip();
+  $('main').disabled=true;$('main').textContent='Saving';$('mark').hidden=true;$('rec').hidden=true;
+  await clipDone;while(s.pending>0)await new Promise(r=>setTimeout(r,100));
+  try{await saveLogs(s)}catch(e){fail(e)}
+  $('main').disabled=false;$('main').className='';$('main').textContent='Start recording';$('qWrap').hidden=false;
+  if(!saveErr)msg(!s.gps.length?'Saved, but no GPS was recorded. Check location permission before you drive again.':!s.mot.length?'Saved, but no motion data was recorded.':'Saved. Use Save all below to copy it to Downloads.');
+  await show();
+}
+function tick(){
+  if(motSeen)set('dMot',motN+' Hz',motN>=25?'ok':'warn');else set('dMot','None','warn');motN=0;
+  if(lastFix&&now()-lastFix.t>5000)set('dGps','Lost','warn');
+  if(on){const t=Math.floor((now()-S.t0)/1000);$('rec').textContent=Math.floor(t/60)+':'+String(t%60).padStart(2,'0');
+    const c=S.clips.at(-1);if(mr?.state==='recording'&&now()-c.start_ms>=CLIP_MS)endClip()}
+  navigator.storage?.estimate?.().then(e=>{const g=(e.quota-e.usage)/1e9;set('dFree',g.toFixed(1)+' GB',g<1?'warn':'')}).catch(()=>{});
+}
+document.addEventListener('visibilitychange',async()=>{
+  if(!ready)return;
+  if(document.hidden){if(on){S.gaps.push({from_ms:Math.round(now())});endClip()}return}
+  wake();
+  if(!stream.active||stream.getVideoTracks()[0].readyState==='ended')try{await openCam()}catch{msg('The camera did not come back. Reload the page.')}
+  if(on){const g=S.gaps.at(-1);if(g&&!g.to_ms)g.to_ms=Math.round(now());await clipDone;if(on&&mr?.state!=='recording')startClip();msg('Recording paused while you were in another app. Keep this page on screen.')}
+});
+addEventListener('beforeunload',e=>{if(on||(!root&&mem.size))e.preventDefault()});
+$('main').onclick=async()=>{if(busy)return;busy=true;try{await(on?stop():ready?start():setup())}finally{busy=false}};
+$('mark').onclick=()=>{S.marks.push({t_ms:Math.round(now()),lat:lastFix?.c.latitude??null,lon:lastFix?.c.longitude??null});$('mark').textContent='Marked '+S.marks.length;setTimeout(()=>$('mark').textContent='Mark this spot (passenger)',900)};
+$('q').onchange=async()=>{if(!ready||on)return;stream.getTracks().forEach(t=>t.stop());try{await openCam()}catch(e){msg('The camera did not reopen ('+e.name+').')}};
+
+// ---------- saved recordings
+const size=b=>b>1e6?(b/1e6).toFixed(0)+' MB':Math.max(1,Math.round(b/1e3))+' KB';
+function save(f,dir){const a=document.createElement('a'),u=URL.createObjectURL(f);a.href=u;a.download=dir+'_'+f.name;document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(u),6e5)}
+const el=(t,x,p)=>{const e=document.createElement(t);if(x)e.textContent=x;p?.append(e);return e};
+async function show(){
+  await init;const L=$('list'),all=await sessions();L.replaceChildren();
+  if(!all.length)return void el('span','Nothing recorded yet. Do a one-minute test in the driveway first.',L).style.setProperty('color','var(--dim)');
+  for(const [n,f] of all){
+    const d=el('div','',L);d.className='s';el('b',n.replace('road_','').replace('_',' at ').replace(/(\d\d)(\d\d)(\d\d)$/,'$1:$2:$3'),d);
+    el('span',f.filter(x=>x.name.startsWith('clip')).length+' clips, '+size(f.reduce((s,x)=>s+x.size,0)),d);
+    const r=el('div','',d);r.className='row';
+    const a=el('button','Save all to Downloads',r);a.onclick=async()=>{a.disabled=true;for(const x of f){save(x,n);await new Promise(r=>setTimeout(r,700))}a.disabled=false;msg('If only one file arrived, allow multiple downloads when Chrome asks, then save again.')};
+    const k=el('button','Delete',r);k.onclick=async()=>{if(on&&S.dir===n)return;if(k.dataset.sure){await drop(n);show()}else{k.dataset.sure=1;k.textContent='Tap again to delete';setTimeout(()=>{delete k.dataset.sure;k.textContent='Delete'},3000)}};
+    const t=el('details','',d);el('summary','Individual files',t);
+    for(const x of f){const q=el('div','',t);q.className='f';el('i',x.name+' ('+size(x.size)+')',q);el('button','Save',q).onclick=()=>save(x,n)}
+  }
+}
+show();
+}
+</script>
+</body>
+</html>
